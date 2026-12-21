@@ -1,0 +1,14 @@
+{
+  "name": "midscene-runner",
+  "version": "1.0.0",
+  "description": "DACT 主流程前端自动化拨测",
+  "type": "module",
+  "scripts": {
+    "probe": "node scripts/probe.js",
+    "probe:headed": "node scripts/probe.js --headed"
+  },
+  "devDependencies": {
+    "@midscene/cli": "^1.20.1",
+    "puppeteer": "^24.6.0"
+  }
+}
