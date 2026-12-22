@@ -38,12 +38,18 @@ const ARTIFACT_DIR = path.join(ROOT, 'artifacts')
 // 第 2 步操作仍由模型执行、断言改为 DOM 软断言（断言不通过只记告警，不算流程失败）；第 4 步仍由模型判断。
 const STEPS = [
   {
-    // DOM 驱动：等待页席位卡片 [data-testid="seat-roster"]，当前用户席位卡片（含「我」/「Me」徽章）显示「在线」/「online」
+    // DOM 驱动：已占席时等待页席位卡片 [data-testid="seat-roster"]，当前用户席位卡片（含「我」/「Me」徽章）显示「在线」/「online」。
+    // 未占席时页面是可加入房间列表 [data-testid="member-home-my-room"]：B 先选定列表里第一个可加入房间，
+    // A、B 依次点该房间的 Enter 按钮（[data-testid="member-enter-<room_id>"]，aria-label 为 Enter room / 进入房间）占席，再等席位在线
     name: '加入房间',
-    run: ({ A, B }) => both(A, B, async (actor) => {
-      await login(actor)
-      await waitSelfSeatOnline(actor)
-    }),
+    run: async ({ A, B }) => {
+      await both(A, B, login)
+      const preferred = await on(B, pickJoinableRoom)
+      debug('A', 'join preferred room from B list:', preferred)
+      await joinSeatIfNeeded(A, preferred)
+      await joinSeatIfNeeded(B, preferred)
+      await both(A, B, waitSelfSeatOnline)
+    },
   },
   {
     // 操作仍由模型完成（领取范围下拉框没有 testID / role，只能靠视觉定位）；断言改为 DOM 读取。
@@ -186,7 +192,6 @@ const SEAT_ONLINE_SUFFIX = [' · online', ' · 在线'] // 席位卡片在线文
 const ROOM_ROLE_BADGE = { A: ['Recorder A', '录音人 A'], B: ['Recorder B', '录音人 B'] }
 const YOU_ARE_PREFIX = ['You are ', '你是'] // 头部徽章：You are … (Recorder A) / 你是…（录音人 A）
 const ENTER_ROOM_BTN = ['Enter room', '进入房间']
-const ENTER_BLOCKED = [...NO_MORE_ITEMS, 'No recording permission', '暂无录音权限'] // 等待页入场提示，出现即说明无法进入房间
 const CLAIM_SCOPE_LABEL = ['Claim scope', '领取范围']
 const CLAIM_SCOPE_HINT = ['themes can be claimed in this scope', '当前范围可领取'] // 标签旁的「N themes can be claimed…」提示行
 const CLAIM_SCOPE_OUTDATED = ['Claim scope cannot be changed', '领取范围暂不可改']
@@ -242,6 +247,93 @@ function describeSeats(state) {
   return `席位=[${seats || '无'}] 席位卡=${state.rosterText.slice(0, 120)} 提示=${state.panelText.slice(0, 160)}`
 }
 
+// 未占席时的可加入房间列表（member-home/my-room-panel.tsx）：容器 [data-testid="member-home-my-room"]，
+// 每行 [data-testid="member-join-row-<room_id>"]，按钮 [data-testid="member-enter-<room_id>"]（aria-label 为 进入房间 / Enter room）。
+// 已占席时页面是等待页 [data-testid="task-room-workspace"]（SeatRoster 在其内）
+function joinStateInPage() {
+  const norm = (s) => (s || '').replace(/\s+/g, ' ').trim()
+  const workspace = !!document.querySelector('[data-testid="task-room-workspace"]')
+  const list = document.querySelector('[data-testid="member-home-my-room"]')
+  const ids = []
+  if (list) {
+    for (const el of list.querySelectorAll('[data-testid^="member-enter-"]')) {
+      const btn = el.matches('[role="button"]') ? el : (el.querySelector('[role="button"]') || el)
+      const id = (el.getAttribute('data-testid') || '').slice('member-enter-'.length)
+      if (id && btn.getAttribute('aria-disabled') !== 'true') ids.push(id)
+    }
+  }
+  return {
+    workspace,
+    list: !!list,
+    ids,
+    listText: list ? norm(list.innerText).slice(0, 400) : '',
+    bodyText: norm(document.body.innerText).slice(0, 300),
+  }
+}
+const QUOTA_EXHAUSTED = ['已用完', 'used up']
+
+// 第 1 步（未占席时）：B 读可加入列表，返回第一个可加入房间的 room_id；已占席返回 null
+async function pickJoinableRoom(actor) {
+  let last = null
+  try {
+    await waitUntil(actor, async () => {
+      last = await evalInPage(actor, joinStateInPage)
+      if (last.workspace) return 'seated'
+      if (last.ids.length || QUOTA_EXHAUSTED.some((t) => last.listText.includes(t))) return 'list'
+      return null
+    }, WAIT_MS, '加入房间：等待可加入房间列表或等待页加载超时', 1000)
+  } catch (err) {
+    err.message = `${err.message} 页面文本=${(last?.bodyText ?? '').slice(0, 200)}`
+    throw err
+  }
+  if (last.workspace) return null
+  const exhausted = QUOTA_EXHAUSTED.find((t) => last.listText.includes(t))
+  if (exhausted && !last.ids.length) throw new Error(`加入房间：可用采集时长已用完，无法加入房间 assertion（${exhausted}）。${last.listText.slice(0, 200)}`)
+  return last.ids[0]
+}
+
+// 第 1 步（未占席时）：在可加入列表里点目标房间的 Enter 按钮占席，等等待页出现；已占席则直接返回
+async function joinSeatIfNeeded(actor, preferredRoomId) {
+  let last = await evalInPage(actor, joinStateInPage)
+  if (last.workspace) return
+  const pick = () => {
+    const state = last
+    if (preferredRoomId && state.ids.includes(preferredRoomId)) return preferredRoomId
+    return state.ids[0]
+  }
+  // 列表可能还在加载或刷新，等目标房间出现
+  await waitUntil(actor, async () => {
+    last = await evalInPage(actor, joinStateInPage)
+    if (last.workspace) return 'seated'
+    const id = pick()
+    return id ? 'ready' : null
+  }, WAIT_MS, '加入房间：等待可加入房间列表中目标房间的 Enter 按钮超时', 1000)
+  if (last.workspace) return
+  const roomId = pick()
+  const handle = await evaluateHandleSafe(actor, (id) => {
+    const el = document.querySelector(`[data-testid="member-enter-${CSS.escape(id)}"]`)
+    if (!el) return null
+    const btn = el.matches('[role="button"]') ? el : (el.querySelector('[role="button"]') || el)
+    return btn.getAttribute('aria-disabled') === 'true' ? null : btn
+  }, roomId)
+  if (!(await clickElementHandle(handle))) throw new Error(`加入房间：点击房间 ${roomId} 的 Enter 按钮失败（元素已消失）超时`)
+  debug(actor.name, 'join clicked room', roomId)
+  await settle(actor)
+  let joined = null
+  try {
+    await waitUntil(actor, async () => {
+      joined = await evalInPage(actor, joinStateInPage)
+      if (joined.workspace) return true
+      const exhausted = QUOTA_EXHAUSTED.find((t) => joined.bodyText.includes(t))
+      if (exhausted) throw new Error(`加入房间：可用采集时长已用完，无法加入房间 assertion（${exhausted}）。${joined.listText.slice(0, 200)}`)
+      return null
+    }, WAIT_MS, `加入房间：点击房间 ${roomId} 的 Enter 后等待等待页出现超时`, 1000)
+  } catch (err) {
+    err.message = `${err.message} 页面文本=${(joined?.bodyText ?? '').slice(0, 200)}`
+    throw err
+  }
+}
+
 // 第 1 步成功条件：带「我 / Me」徽章的当前用户席位卡片显示在线（原来是 aiWaitFor）
 async function waitSelfSeatOnline(actor) {
   let last = null
@@ -249,7 +341,7 @@ async function waitSelfSeatOnline(actor) {
     await waitUntil(actor, async () => {
       last = await evalInPage(actor, readSeatsInPage, SEAT_ROLE, SELF_BADGE, SEAT_ONLINE_SUFFIX)
       return last.seats.some((s) => s.isSelf && s.online)
-    }, WAIT_MS, '加入房间：等待带「我 / Me」标记的当前用户席位显示在线', 1000)
+    }, WAIT_MS, '加入房间：等待带「我 / Me」标记的当前用户席位显示在线超时', 1000)
   } catch (err) {
     err.message = `${err.message}（${describeSeats(last)}）`
     throw err
@@ -263,7 +355,7 @@ async function waitBothSeatsOnline(actor) {
     await waitUntil(actor, async () => {
       last = await evalInPage(actor, readSeatsInPage, SEAT_ROLE, SELF_BADGE, SEAT_ONLINE_SUFFIX)
       return last.seats.length === 2 && last.seats.every((s) => s.online)
-    }, WAIT_MS, '进入房间：等待两位采集员席位都显示在线', 1000)
+    }, WAIT_MS, '进入房间：等待两位采集员席位都显示在线超时', 1000)
   } catch (err) {
     err.message = `${err.message}（${describeSeats(last)}）`
     throw err
@@ -318,6 +410,8 @@ function enterRoomInPage() {
 
 // 第 3 步：等「进入房间 / Enter room」按钮可用后真实点击。面板出现配额用尽 / 无主题 / 无权限提示时按 assertion 失败
 async function clickEnterRoom(actor) {
+  // 等待页入场提示（配额用尽 / 无主题 / 无权限），出现即说明无法进入房间（NO_MORE_ITEMS 定义在下方，函数内取用避免 TDZ）
+  const ENTER_BLOCKED = [...NO_MORE_ITEMS, 'No recording permission', '暂无录音权限']
   const deadline = Date.now() + WAIT_MS
   let last = null
   let clickedOnce = false
