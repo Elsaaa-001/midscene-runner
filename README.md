@@ -65,7 +65,22 @@ node scripts/secondary/run.js --scenario=S3 --debug
 | 8 | 提交录音 | A 发起，B 确认 |
 | 9 | 领取下一条目 | A 发起，B 确认 |
 
-步骤和提示词定义在 `scripts/probe.js` 的 `STEPS` 中。前端改版时，改对应步骤的自然语言描述即可。
+步骤定义在 `scripts/probe.js` 的 `STEPS` 中。9 步里只有两步调模型，其余 7 步是 DOM 操作，前端改版时改的东西不一样：
+
+| 步骤 | 实现方式 | 改版时改什么 |
+|-|-|-|
+| 2 选择批次 | 操作由模型执行（领取范围下拉框没有 testID / role，只能靠视觉定位），断言是 DOM 软断言 | `aiAct` 的提示词（`probe.js:60`） |
+| 4 确认数据授权 | 模型判断弹窗是否出现、勾选并确认 | `aiBoolean` 和 `aiAct` 的提示词（`probe.js:89`、`:92`） |
+| 其余 7 步 | DOM 操作，不调模型 | 文案常量和选择器，见下 |
+
+DOM 步骤要改的是两类东西：
+
+- **文案常量**：`SEAT_ROLE`、`ROOM_BTN`、`STATUS_TEXT`、`DIALOG_TITLE`、`PREFLIGHT_TEXT`、`SETUP_*` 等，取自 dact-app 的 i18n（`room-copy-tables/zh-CN.ts`、`en-US.ts`、`task-room-flow-copy.ts` 等）。每个常量都是中英文两种写法的数组，前端改文案时同步这里。
+- **选择器**：`#in-page-room-root`（录音房间）、`[data-testid="room-dialog-scrim"]`（弹窗）、`[data-testid="seat-roster"]`（席位卡片）、`[data-testid="claim-panel"]`（进入房间面板）、`[data-testid="member-enter-<room_id>"]`（可加入房间列表的进入按钮）等。
+
+确认弹窗 30 秒内无人确认会被服务端作废，所以开始录音、提交录音、领取下一条目这些带确认的步骤必须用 DOM 轮询 + 真实点击，不能改回模型。
+
+次流程的前缀（`scripts/secondary/prefix.js`）是同样的结构，也是这两步调模型，改版时两边都要改。
 
 ## 次流程
 
