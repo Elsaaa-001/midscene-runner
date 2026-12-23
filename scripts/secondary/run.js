@@ -11,7 +11,8 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import puppeteer from 'puppeteer'
 import {
-  ROOT, HEADED, RECORDS_FILE, ARTIFACT_DIR, elapsed, requireEnv, sleep, debug,
+  ROOT, HEADED, RECORDS_FILE, ARTIFACT_DIR, FAILURE_SCREENSHOT_TIMEOUT_MS,
+  TEARDOWN_TIMEOUT_MS, elapsed, requireEnv, sleep, debug,
 } from './config.js'
 import { openActor } from './runtime.js'
 import { SCENARIOS } from './scenarios.js'
@@ -46,7 +47,7 @@ async function main() {
 
     for (const [i, step] of steps.entries()) {
       if (failed) {
-        records.push(makeRecord(runId, i, step, { status: 'skipped', started_at: new Date().toISOString() }, scenario.flow))
+        appendRecord(records, makeRecord(runId, i, step, { status: 'skipped', started_at: new Date().toISOString() }, scenario.flow))
         continue
       }
       let startedAt = new Date().toISOString()
@@ -60,31 +61,46 @@ async function main() {
           t0 = performance.now()
         }
         const status = (await step.run(actors, ctx)) === 'skipped' ? 'skipped' : 'success'
-        records.push(makeRecord(runId, i, step, {
+        appendRecord(records, makeRecord(runId, i, step, {
           status, started_at: startedAt, duration_ms: elapsed(t0), warnings,
         }, scenario.flow))
       } catch (err) {
         failed = true
         const duration = elapsed(t0)
-        const artifact = await saveScreenshots(actors, runId, i + 1)
-        records.push(makeRecord(runId, i, step, {
+        const failureRecord = makeRecord(runId, i, step, {
           status: 'fail',
           started_at: startedAt,
           duration_ms: duration,
           error_type: classify(err),
           error_msg: `[${err.actor ?? '?'}] ${String(err?.message ?? err)}`.slice(0, 500),
-          artifact,
           warnings,
-        }, scenario.flow))
+        }, scenario.flow)
+        appendRecord(records, failureRecord)
+        let artifact = null
+        try {
+          artifact = await withTimeout(
+            saveScreenshots(browser, actors, runId, i + 1),
+            FAILURE_SCREENSHOT_TIMEOUT_MS * 3,
+            '失败截图',
+          )
+        } catch (screenshotErr) {
+          console.warn(`[screenshot] step${i + 1} 整体失败：${screenshotErr.message}`)
+        }
+        failureRecord.artifact = artifact
+        rewriteRecord(failureRecord)
       }
       printProgress(records.at(-1))
     }
   } finally {
-    for (const actor of Object.values(actors)) await actor.agent.destroy().catch(() => {})
-    await browser.close().catch(() => {})
+    try {
+      await withTimeout(teardown(actors, browser), TEARDOWN_TIMEOUT_MS, '浏览器收尾')
+    } catch (err) {
+      console.warn(`[teardown] ${err.message}`)
+      browser.disconnect()
+      browser.process()?.kill()
+    }
   }
 
-  writeRecords(records)
   printSummary(runId, records, scenario)
   process.exitCode = failed ? 1 : 0
 }
@@ -116,32 +132,78 @@ function classify(err) {
   return 'script'
 }
 
-async function saveScreenshots(actors, runId, stepIndex) {
+async function saveScreenshots(browser, actors, runId, stepIndex) {
   fs.mkdirSync(ARTIFACT_DIR, { recursive: true })
   const paths = []
-  for (const actor of Object.values(actors)) {
-    const file = path.join(ARTIFACT_DIR, `${runId.slice(0, 8)}-sec-step${stepIndex}-${actor.name}.png`)
-    let lastErr = null
-    for (let attempt = 1; attempt <= 2; attempt += 1) {
-      try {
-        await actor.page.bringToFront().catch(() => {})
-        await actor.page.screenshot({ path: file })
-        paths.push(path.relative(ROOT, file))
-        lastErr = null
-        break
-      } catch (err) {
-        lastErr = err
-        if (attempt === 1) await sleep(500)
+  const screenshotBrowser = await puppeteer.connect({
+    browserWSEndpoint: browser.wsEndpoint(),
+    protocolTimeout: FAILURE_SCREENSHOT_TIMEOUT_MS,
+  })
+  try {
+    const pages = await screenshotBrowser.pages()
+    const pageByTargetId = new Map(pages.map((page) => [page.target()._targetId, page]))
+    const actorsList = Object.values(actors)
+    const results = await Promise.allSettled(actorsList.map(async (actor) => {
+      const file = path.join(ARTIFACT_DIR, `${runId.slice(0, 8)}-sec-step${stepIndex}-${actor.name}.png`)
+      const page = pageByTargetId.get(actor.page.target()._targetId)
+      if (!page) throw new Error('独立截图连接中找不到对应页面')
+      let lastErr = null
+      for (let attempt = 1; attempt <= 2; attempt += 1) {
+        try {
+          await page.screenshot({ path: file })
+          paths.push(path.relative(ROOT, file))
+          lastErr = null
+          break
+        } catch (err) {
+          lastErr = err
+          if (attempt === 1) await sleep(500)
+        }
+      }
+      if (lastErr) throw lastErr
+    }))
+    for (const [index, result] of results.entries()) {
+      if (result.status === 'rejected') {
+        console.warn(`[screenshot] step${stepIndex} ${actorsList[index].name} 失败：${result.reason.message}`)
       }
     }
-    if (lastErr) console.warn(`[screenshot] step${stepIndex} ${actor.name} 失败：${lastErr.message}`)
+  } finally {
+    screenshotBrowser.disconnect()
   }
   return paths.join(',') || null
 }
 
-function writeRecords(records) {
+function appendRecord(records, record) {
+  records.push(record)
   fs.mkdirSync(path.dirname(RECORDS_FILE), { recursive: true })
-  fs.appendFileSync(RECORDS_FILE, records.map((r) => JSON.stringify(r)).join('\n') + '\n')
+  fs.appendFileSync(RECORDS_FILE, JSON.stringify(record) + '\n')
+}
+
+function rewriteRecord(record) {
+  const lines = fs.readFileSync(RECORDS_FILE, 'utf8').trimEnd().split('\n')
+  const index = lines.findIndex((line) => {
+    try {
+      const current = JSON.parse(line)
+      return current.run_id === record.run_id && current.step_index === record.step_index
+    } catch {
+      return false
+    }
+  })
+  if (index < 0) return
+  lines[index] = JSON.stringify(record)
+  fs.writeFileSync(RECORDS_FILE, lines.join('\n') + '\n')
+}
+
+async function teardown(actors, browser) {
+  for (const actor of Object.values(actors)) await actor.agent.destroy().catch(() => {})
+  await browser.close().catch(() => {})
+}
+
+function withTimeout(promise, timeoutMs, label) {
+  let timer
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(label + '超时（' + timeoutMs / 1000 + 's）')), timeoutMs)
+  })
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer))
 }
 
 function printProgress(r) {
